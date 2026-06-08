@@ -1,6 +1,10 @@
 package com.ecommerce.data_generator;
 
 import java.math.BigDecimal;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
+import java.lang.management.MemoryType;
+import java.lang.management.MemoryUsage;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -18,6 +22,8 @@ import net.datafaker.Faker;
 public class DataGenerator {
 
     private static final int BATCH_SIZE = 100_000;
+    private static final int DEMO_ROW_COUNT = 50_000;
+    private static final int DEMO_BATCH_SIZE = 10_000;
     private static final Random RANDOM = new Random();
     private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -47,6 +53,74 @@ public class DataGenerator {
 
         System.out.println("Users done: " + userIds.size());
         return userIds;
+    }
+
+    public static void insertUsersSingle(Connection conn, int count) throws SQLException {
+        String sql = "INSERT INTO users(email, phone, full_name, created_at) VALUES(?,?,?,?)";
+        long runId = System.currentTimeMillis();
+        int phoneSeed = (int) (runId % 90_000_000);
+        long start = System.currentTimeMillis();
+
+        conn.setAutoCommit(false);
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 1; i <= count; i++) {
+                ps.setString(1, "single_user_" + runId + "_" + i + "@gmail.com");
+                ps.setString(2, String.format("09%08d", (phoneSeed + i) % 100_000_000));
+                ps.setString(3, "Single_User_" + runId + "_" + i);
+                ps.setString(4, randomDateTime());
+                ps.executeUpdate();
+
+                if (i % DEMO_BATCH_SIZE == 0) {
+                    conn.commit();
+                    printProgress("Single insert users", i, 10_000);
+                }
+            }
+
+            if (count % DEMO_BATCH_SIZE != 0) {
+                conn.commit();
+            }
+        } catch (SQLException e) {
+            conn.rollback();
+            throw e;
+        }
+
+        System.out.printf("Single insert users done: %d rows in %d ms%n",
+                count, System.currentTimeMillis() - start);
+    }
+
+    public static void insertUsersBatchDemo(Connection conn, int count) throws SQLException {
+        String sql = "INSERT INTO users(email, phone, full_name, created_at) VALUES(?,?,?,?)";
+        long runId = System.currentTimeMillis();
+        int phoneSeed = (int) (runId % 90_000_000);
+        long start = System.currentTimeMillis();
+
+        conn.setAutoCommit(false);
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 1; i <= count; i++) {
+                ps.setString(1, "batch_user_" + runId + "_" + i + "@gmail.com");
+                ps.setString(2, String.format("09%08d", (phoneSeed + i) % 100_000_000));
+                ps.setString(3, "Batch_User_" + runId + "_" + i);
+                ps.setString(4, randomDateTime());
+                ps.addBatch();
+
+                if (i % DEMO_BATCH_SIZE == 0) {
+                    ps.executeBatch();
+                    conn.commit();
+                    printProgress("Batch insert users", i, 10_000);
+                }
+            }
+
+            if (count % DEMO_BATCH_SIZE != 0) {
+                ps.executeBatch();
+                conn.commit();
+            }
+        } catch (SQLException e) {
+            conn.rollback();
+            throw e;
+        }
+
+        System.out.printf("Batch insert users done: %d rows in %d ms%n",
+                count, System.currentTimeMillis() - start);
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -240,6 +314,26 @@ public class DataGenerator {
     // MAIN
     // ─────────────────────────────────────────────────────────────────────
     public static void main(String[] args) throws SQLException {
+        resetPeakMemoryUsage();
+
+        if (args.length == 1 && "single-users-50000".equalsIgnoreCase(args[0])) {
+            try (Connection conn = DBConnection.getConnection()) {
+                insertUsersSingle(conn, DEMO_ROW_COUNT);
+            }
+            printPeakMemoryUsage();
+            System.out.println("=== DONE ===");
+            return;
+        }
+
+        if (args.length == 1 && "batch-users-50000".equalsIgnoreCase(args[0])) {
+            try (Connection conn = DBConnection.getConnection()) {
+                insertUsersBatchDemo(conn, DEMO_ROW_COUNT);
+            }
+            printPeakMemoryUsage();
+            System.out.println("=== DONE ===");
+            return;
+        }
+
         RunConfig config = RunConfig.fromArgs(args);
 
         try (Connection conn = DBConnection.getConnection()) {
@@ -250,6 +344,7 @@ public class DataGenerator {
             insertOrderItems(conn, config.orderItems(), orderIds, productIds);
         }
 
+        printPeakMemoryUsage();
         System.out.println("=== DONE ===");
     }
 
@@ -283,6 +378,32 @@ public class DataGenerator {
 
     private static void printProgress(String label, int current, int interval) {
         if (current % interval == 0) System.out.println(label + ": " + current + " rows...");
+    }
+
+    private static void resetPeakMemoryUsage() {
+        for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
+            try {
+                pool.resetPeakUsage();
+            } catch (UnsupportedOperationException ignored) {
+                // Some JVM memory pools do not support peak reset.
+            }
+        }
+    }
+
+    private static void printPeakMemoryUsage() {
+        long peakHeapBytes = 0L;
+        for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
+            if (pool.getType() != MemoryType.HEAP) {
+                continue;
+            }
+
+            MemoryUsage peakUsage = pool.getPeakUsage();
+            if (peakUsage != null && peakUsage.getUsed() > 0) {
+                peakHeapBytes += peakUsage.getUsed();
+            }
+        }
+
+        System.out.printf("Peak heap memory: %.2f MB%n", peakHeapBytes / (1024.0 * 1024.0));
     }
 
     /** Random datetime trong khoảng 2023–2024 */
@@ -322,7 +443,8 @@ public class DataGenerator {
             }
             if (args.length != 0) {
                 throw new IllegalArgumentException(
-                    "Usage: DataGenerator smoke | <users> <products> <orders> <orderItems>"
+                    "Usage: DataGenerator smoke | single-users-50000 | batch-users-50000 | "
+                    + "<users> <products> <orders> <orderItems>"
                 );
             }
             // FIX: default đúng với target schema
